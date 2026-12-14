@@ -78,24 +78,26 @@ class ExplanationResult:
             f"GNN Explanation for Component Node #{self.target_node_id}: {self.target_node_name}",
             "=" * 65,
             f"Target Class: {self.target_class} | Predicted Class: {self.predicted_class} | P(Smell) = {self.base_probability:.4f}",
-            f"Metrics: Fidelity+ = {self.fidelity_plus:.4f} | Fidelity- = {self.fidelity_minus:.4f} | Sparsity = {self.sparsity:.4f}",
+            f"Metrics: Fidelity+ = {self.fidelity_plus:+.4f} | Fidelity- = {self.fidelity_minus:+.4f} | Sparsity = {self.sparsity:.4f}",
             "\n--- Top Explanatory Edges (Structural Influences) ---",
         ]
+        if not self.top_edges:
+            lines.append("  (No positively contributing edges found)")
         for idx, e in enumerate(self.top_edges, 1):
             src_t, rel, dst_t = e.edge_type
             lines.append(
-                f"  {idx:2d}. [{src_t}] {e.src_name} --({rel})--> [{dst_t}] {e.dst_name} (score: {e.importance:.4f})"
+                f"  {idx:2d}. [{src_t}] {e.src_name} --({rel})--> [{dst_t}] {e.dst_name} (score: {e.importance:+.4f})"
             )
 
         lines.append("\n--- Top Explanatory Class Metrics (Internal Anomaly) ---")
         for metric, score in sorted(
             self.class_feature_importances.items(), key=lambda x: x[1], reverse=True
         ):
-            lines.append(f"  - {metric:<24}: {score:.4f}")
+            lines.append(f"  - {metric:<24}: {score:+.4f}")
 
         lines.append("\n--- Component Metrics ---")
         for metric, score in self.component_feature_importances.items():
-            lines.append(f"  - {metric:<24}: {score:.4f}")
+            lines.append(f"  - {metric:<24}: {score:+.4f}")
         lines.append("=" * 65)
         return "\n".join(lines)
 
@@ -133,59 +135,62 @@ class ONNXGNNExplainer:
         target_node_id: int,
     ) -> Tuple[Dict[str, Set[int]], Dict[Tuple[str, str, str], List[int]]]:
         """
-        Extracts the k-hop computational ego-network around the target Component node.
+        Extracts the exact k-hop directed backward computational ego-network
+        around the target Component node matching PyG source-to-target message passing.
         """
         comp_nodes: Set[int] = {target_node_id}
         class_nodes: Set[int] = set()
-        edge_subsets: Dict[Tuple[str, str, str], List[int]] = {
-            et: [] for et in EDGE_TYPES
+        comp_frontier: Set[int] = {target_node_id}
+        class_frontier: Set[int] = set()
+
+        edge_subsets_sets: Dict[Tuple[str, str, str], Set[int]] = {
+            et: set() for et in EDGE_TYPES
         }
 
-        e_cc = graph[EDGE_TYPES[0]].edge_index.cpu().numpy()
-        e_cl = graph[EDGE_TYPES[1]].edge_index.cpu().numpy()
-        e_cbc = graph[EDGE_TYPES[2]].edge_index.cpu().numpy()
-        e_ll = graph[EDGE_TYPES[3]].edge_index.cpu().numpy()
+        edge_arrays: Dict[Tuple[str, str, str], Optional[np.ndarray]] = {}
+        for et in EDGE_TYPES:
+            if et in graph.edge_types and hasattr(graph[et], "edge_index"):
+                edge_arrays[et] = graph[et].edge_index.cpu().numpy()
+            else:
+                edge_arrays[et] = None
 
         for _ in range(self.num_hops):
-            # 1. Component contains Component
-            if e_cc.shape[1] > 0:
-                for idx in range(e_cc.shape[1]):
-                    u, v = int(e_cc[0, idx]), int(e_cc[1, idx])
-                    if u in comp_nodes or v in comp_nodes:
-                        comp_nodes.add(u)
-                        comp_nodes.add(v)
-                        if idx not in edge_subsets[EDGE_TYPES[0]]:
-                            edge_subsets[EDGE_TYPES[0]].append(idx)
+            if not comp_frontier and not class_frontier:
+                break
 
-            # 2. Component contains Class
-            if e_cl.shape[1] > 0:
-                for idx in range(e_cl.shape[1]):
-                    u, v = int(e_cl[0, idx]), int(e_cl[1, idx])
-                    if u in comp_nodes:
-                        class_nodes.add(v)
-                        if idx not in edge_subsets[EDGE_TYPES[1]]:
-                            edge_subsets[EDGE_TYPES[1]].append(idx)
+            next_comp_frontier: Set[int] = set()
+            next_class_frontier: Set[int] = set()
 
-            # 3. Class contained by Component
-            if e_cbc.shape[1] > 0:
-                for idx in range(e_cbc.shape[1]):
-                    u, v = int(e_cbc[0, idx]), int(e_cbc[1, idx])
-                    if v in comp_nodes or u in class_nodes:
-                        class_nodes.add(u)
-                        comp_nodes.add(v)
-                        if idx not in edge_subsets[EDGE_TYPES[2]]:
-                            edge_subsets[EDGE_TYPES[2]].append(idx)
+            for et in EDGE_TYPES:
+                e_arr = edge_arrays[et]
+                if e_arr is None or e_arr.shape[1] == 0:
+                    continue
 
-            # 4. Class imports Class
-            if e_ll.shape[1] > 0:
-                for idx in range(e_ll.shape[1]):
-                    u, v = int(e_ll[0, idx]), int(e_ll[1, idx])
-                    if u in class_nodes or v in class_nodes:
-                        class_nodes.add(u)
-                        class_nodes.add(v)
-                        if idx not in edge_subsets[EDGE_TYPES[3]]:
-                            edge_subsets[EDGE_TYPES[3]].append(idx)
+                src_t, _, dst_t = et
+                dst_frontier = comp_frontier if dst_t == "Component" else class_frontier
+                if not dst_frontier:
+                    continue
 
+                # PyG MessagePassing uses flow="source_to_target" (u -> v),
+                # so only incoming edges into the current frontier affect the target node.
+                for idx in range(e_arr.shape[1]):
+                    u, v = int(e_arr[0, idx]), int(e_arr[1, idx])
+                    if v in dst_frontier:
+                        edge_subsets_sets[et].add(idx)
+                        if src_t == "Component":
+                            next_comp_frontier.add(u)
+                        else:
+                            next_class_frontier.add(u)
+
+            # Synchronous hop advance: only expand newly discovered nodes next hop
+            comp_frontier = next_comp_frontier - comp_nodes
+            class_frontier = next_class_frontier - class_nodes
+            comp_nodes.update(next_comp_frontier)
+            class_nodes.update(next_class_frontier)
+
+        edge_subsets: Dict[Tuple[str, str, str], List[int]] = {
+            et: sorted(list(indices)) for et, indices in edge_subsets_sets.items()
+        }
         return {"Component": comp_nodes, "Class": class_nodes}, edge_subsets
 
     def explain(
@@ -199,20 +204,33 @@ class ONNXGNNExplainer:
         c_map = class_mapping or {}
         comp_map = component_mapping or {}
 
-        # 1. Base inference
+        # 1. Base inference & bounds validation
+        num_comps = graph["Component"].x.shape[0]
+        if target_node_id < 0 or target_node_id >= num_comps:
+            raise ValueError(
+                f"target_node_id={target_node_id} out of range for graph with {num_comps} Component nodes."
+            )
+
         _, base_probs = self.runner.predict_graph(graph)
         p0 = float(base_probs[target_node_id, target_class])
         predicted_cls = int(np.argmax(base_probs[target_node_id]))
 
-        # 2. Extract computation neighborhood
+        # 2. Extract exact directed k-hop computation neighborhood
         sub_nodes, sub_edges = self.extract_subgraph(graph, target_node_id)
 
-        # 3. Edge Attribution
+        # 3. Edge Attribution (signed marginal probability drop: P0 - P_ablated)
         x_c = graph["Class"].x.cpu().numpy()
         x_comp = graph["Component"].x.cpu().numpy()
-        edges_base = {et: graph[et].edge_index.cpu().numpy() for et in EDGE_TYPES}
+        edges_base = {
+            et: (
+                graph[et].edge_index.cpu().numpy()
+                if et in graph.edge_types and hasattr(graph[et], "edge_index")
+                else np.empty((2, 0), dtype=np.int64)
+            )
+            for et in EDGE_TYPES
+        }
 
-        ranked_edges: List[EdgeAttribution] = []
+        ranked_edges_with_idx: List[Tuple[EdgeAttribution, int]] = []
         for et in EDGE_TYPES:
             n_edges = edges_base[et].shape[1]
             active_indices = sub_edges[et]
@@ -232,7 +250,7 @@ class ONNXGNNExplainer:
                     e_ablated[EDGE_TYPES[3]],
                 )
                 p_ablated = float(probs_ablated[target_node_id, target_class])
-                drop = max(0.0, p0 - p_ablated)
+                drop = p0 - p_ablated
 
                 src_id = int(edges_base[et][0, idx])
                 dst_id = int(edges_base[et][1, idx])
@@ -249,21 +267,29 @@ class ONNXGNNExplainer:
                     else comp_map.get(dst_id, f"Comp_{dst_id}")
                 )
 
-                ranked_edges.append(
-                    EdgeAttribution(
-                        edge_type=et,
-                        src_id=src_id,
-                        dst_id=dst_id,
-                        src_name=src_name,
-                        dst_name=dst_name,
-                        importance=drop,
+                ranked_edges_with_idx.append(
+                    (
+                        EdgeAttribution(
+                            edge_type=et,
+                            src_id=src_id,
+                            dst_id=dst_id,
+                            src_name=src_name,
+                            dst_name=dst_name,
+                            importance=drop,
+                        ),
+                        idx,
                     )
                 )
 
-        ranked_edges.sort(key=lambda x: x.importance, reverse=True)
-        top_edges = ranked_edges[: self.top_k_edges]
+        ranked_edges_with_idx.sort(key=lambda x: x[0].importance, reverse=True)
+        # Keep only positively contributing edges in the explanatory subgraph G_exp
+        positive_edges_with_idx = [
+            item for item in ranked_edges_with_idx if item[0].importance > 1e-6
+        ]
+        selected_edges_with_idx = positive_edges_with_idx[: self.top_k_edges]
+        top_edges = [item[0] for item in selected_edges_with_idx]
 
-        # 4. Class Feature Attribution
+        # 4. Class Feature Attribution (signed marginal drop; 0.0 = mean baseline for standardized features)
         class_feat_importances: Dict[str, float] = {}
         rel_class_nodes = list(sub_nodes["Class"])
         if x_c.shape[1] > 0 and len(rel_class_nodes) > 0:
@@ -284,11 +310,11 @@ class ONNXGNNExplainer:
                     edges_base[EDGE_TYPES[2]],
                     edges_base[EDGE_TYPES[3]],
                 )
-                class_feat_importances[f_name] = max(
-                    0.0, p0 - float(p_ablated[target_node_id, target_class])
+                class_feat_importances[f_name] = p0 - float(
+                    p_ablated[target_node_id, target_class]
                 )
 
-        # 5. Component Feature Attribution
+        # 5. Component Feature Attribution (signed marginal drop; 0.0 = mean baseline for standardized features)
         comp_feat_importances: Dict[str, float] = {}
         rel_comp_nodes = list(sub_nodes["Component"])
         if x_comp.shape[1] > 0:
@@ -309,12 +335,18 @@ class ONNXGNNExplainer:
                     edges_base[EDGE_TYPES[2]],
                     edges_base[EDGE_TYPES[3]],
                 )
-                comp_feat_importances[f_name] = max(
-                    0.0, p0 - float(p_ablated[target_node_id, target_class])
+                comp_feat_importances[f_name] = p0 - float(
+                    p_ablated[target_node_id, target_class]
                 )
 
         # 6. Fidelity+ (Comprehensiveness) and Fidelity- (Sufficiency)
-        top_edge_keys = set((e.edge_type, e.src_id, e.dst_id) for e in top_edges)
+        # Track selected edges by exact (edge_type, edge_idx) to handle parallel edges accurately.
+        selected_idx_by_type: Dict[Tuple[str, str, str], Set[int]] = {
+            et: set() for et in EDGE_TYPES
+        }
+        for attr, idx in selected_edges_with_idx:
+            selected_idx_by_type[attr.edge_type].add(idx)
+
         e_without: Dict[Tuple[str, str, str], np.ndarray] = {}
         e_only: Dict[Tuple[str, str, str], np.ndarray] = {}
 
@@ -323,11 +355,9 @@ class ONNXGNNExplainer:
             keep_mask = np.zeros(ed.shape[1], dtype=bool)
             drop_mask = np.ones(ed.shape[1], dtype=bool)
 
-            for i in range(ed.shape[1]):
-                u, v = int(ed[0, i]), int(ed[1, i])
-                if (et, u, v) in top_edge_keys:
-                    keep_mask[i] = True
-                    drop_mask[i] = False
+            for idx in selected_idx_by_type[et]:
+                keep_mask[idx] = True
+                drop_mask[idx] = False
 
             e_only[et] = ed[:, keep_mask]
             e_without[et] = ed[:, drop_mask]
@@ -349,11 +379,14 @@ class ONNXGNNExplainer:
             e_only[EDGE_TYPES[3]],
         )
 
-        fidelity_plus = max(0.0, p0 - float(p_without[target_node_id, target_class]))
+        # Unclamped signed probability fidelity (Yuan et al., TPAMI 2022)
+        fidelity_plus = float(p0 - float(p_without[target_node_id, target_class]))
         fidelity_minus = float(p0 - float(p_only[target_node_id, target_class]))
 
         total_sub_edges = sum(len(s) for s in sub_edges.values())
-        sparsity = 1.0 - (len(top_edges) / max(1, total_sub_edges))
+        sparsity = (
+            1.0 - (len(top_edges) / total_sub_edges) if total_sub_edges > 0 else 1.0
+        )
 
         target_name = comp_map.get(target_node_id, f"Component_{target_node_id}")
 
@@ -420,6 +453,8 @@ class ExplanationVisualizer:
         normal_edges, important_edges, weights = [], [], []
 
         for et in EDGE_TYPES:
+            if et not in graph.edge_types or not hasattr(graph[et], "edge_index"):
+                continue
             src_t, rel, dst_t = et
             e_idx = graph[et].edge_index.cpu().numpy()
             for i in range(e_idx.shape[1]):
@@ -433,6 +468,20 @@ class ExplanationVisualizer:
                         weights.append(top_edge_scores[(sn, dn)])
                     else:
                         normal_edges.append((sn, dn))
+
+        # Fallback when rendering from a JSON payload without a full graph .pt file
+        if G.number_of_edges() == 0 and result.top_edges:
+            for e in result.top_edges:
+                src_t, _, dst_t = e.edge_type
+                sn = f"{src_t}_{e.src_id}"
+                dn = f"{dst_t}_{e.dst_id}"
+                if sn not in G:
+                    G.add_node(sn, label=os.path.basename(e.src_name), type=src_t)
+                if dn not in G:
+                    G.add_node(dn, label=os.path.basename(e.dst_name), type=dst_t)
+                G.add_edge(sn, dn)
+                important_edges.append((sn, dn))
+                weights.append(e.importance)
 
         pos = nx.spring_layout(G, seed=42, k=1.4)
         target_name = f"Component_{result.target_node_id}"
@@ -503,7 +552,8 @@ class ExplanationVisualizer:
 
         ax_graph.set_title(
             f"Explanatory Subgraph (ONNX) - {os.path.basename(result.target_node_name)}\n"
-            f"P(Smell) = {result.base_probability:.3f} | Fid+ = {result.fidelity_plus:.3f}, Sparsity = {result.sparsity:.2f}",
+            f"P(Smell) = {result.base_probability:.3f} | Fid+ = {result.fidelity_plus:.3f}, "
+            f"Fid- = {result.fidelity_minus:.3f}, Sparsity = {result.sparsity:.2f}",
             fontsize=12,
             fontweight="bold",
         )
@@ -520,24 +570,39 @@ class ExplanationVisualizer:
         vals = [x[1] for x in sorted_feats]
         y_pos = np.arange(len(names))
 
-        colors = ["#ff4d4d" if v > 0.005 else "#4da6ff" for v in vals]
+        colors = [
+            "#ff4d4d" if v > 0.005 else ("#4da6ff" if v < -0.005 else "#999999")
+            for v in vals
+        ]
         bars = ax_bar.barh(y_pos, vals, color=colors, edgecolor="black", alpha=0.85)
+        ax_bar.axvline(0.0, color="black", linewidth=0.8)
         ax_bar.set_yticks(y_pos)
         ax_bar.set_yticklabels(names, fontsize=10)
         ax_bar.invert_yaxis()
-        ax_bar.set_xlabel("Attribution Score (Drop in P(Smell))", fontsize=11)
+        ax_bar.set_xlabel("Attribution Score (Signed Drop in P(Smell))", fontsize=11)
         ax_bar.set_title("Node Metric Importance", fontsize=12, fontweight="bold")
         ax_bar.grid(axis="x", linestyle="--", alpha=0.5)
 
         for bar in bars:
             w = bar.get_width()
-            ax_bar.text(
-                w + 0.001,
-                bar.get_y() + bar.get_height() / 2,
-                f"{w:.4f}",
-                va="center",
-                fontsize=9,
-            )
+            if w >= 0:
+                ax_bar.text(
+                    w + 0.001,
+                    bar.get_y() + bar.get_height() / 2,
+                    f"{w:+.4f}",
+                    va="center",
+                    ha="left",
+                    fontsize=9,
+                )
+            else:
+                ax_bar.text(
+                    w - 0.001,
+                    bar.get_y() + bar.get_height() / 2,
+                    f"{w:+.4f}",
+                    va="center",
+                    ha="right",
+                    fontsize=9,
+                )
 
         plt.tight_layout()
         plt.savefig(save_path, dpi=300, bbox_inches="tight")
@@ -622,6 +687,16 @@ def main():
             scaler = NodeFeatureScaler()
             scaler.load_state_dict(ckpt["scaler_state"])
             graph = scaler.transform_single(graph)
+        else:
+            logger.warning(
+                f"Checkpoint '{args.checkpoint}' has no 'scaler_state'. "
+                "Using raw features; 0.0 feature ablation may not represent dataset mean."
+            )
+    else:
+        logger.warning(
+            f"Checkpoint '{args.checkpoint}' not found. "
+            "Skipping feature scaling; 0.0 feature ablation may not represent dataset mean."
+        )
 
     # 4. Select Target Node
     if args.node is not None:
